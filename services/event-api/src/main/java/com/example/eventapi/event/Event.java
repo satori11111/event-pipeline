@@ -1,9 +1,12 @@
-package com.example.eventapi;
+package com.example.eventapi.event;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 import java.time.Instant;
 import java.util.UUID;
@@ -15,8 +18,13 @@ public class Event {
     @Id
     private UUID id;
 
-    @Column(columnDefinition = "TEXT", nullable = false)
-    private String payload;
+    @Column(columnDefinition = "jsonb", nullable = false)
+    @JdbcTypeCode(SqlTypes.JSON)
+    private JsonNode payload;
+
+    /** Generated column extracted from payload->>'type'. Read-only from JPA. */
+    @Column(name = "type", insertable = false, updatable = false, length = 255)
+    private String type;
 
     @Column(nullable = false, length = 50)
     private String status;
@@ -27,8 +35,10 @@ public class Event {
     public UUID getId() { return id; }
     public void setId(UUID id) { this.id = id; }
 
-    public String getPayload() { return payload; }
-    public void setPayload(String payload) { this.payload = payload; }
+    public JsonNode getPayload() { return payload; }
+    public void setPayload(JsonNode payload) { this.payload = payload; }
+
+    public String getType() { return type; }
 
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status = status; }

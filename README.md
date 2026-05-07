@@ -209,3 +209,86 @@ The repo should contain:
 
 Reasonable clarifying questions are welcome and will not count against you.
 Reach out to contact us before assuming.
+
+---
+
+## Implementation
+
+Four tasks against the spec above:
+
+- **Read API** — `GET /events/{id}`, `GET /events?type=&from=&to=&page=&size=`.
+  Filters pushed to the DB via `JpaSpecificationExecutor`; default size 20,
+  max 100; ISO-8601 input including offsets (`...+02:00`) accepted via a
+  custom `Converter<String, Instant>`; payload returned as a JSON object,
+  not a quoted blob.
+- **Statistics** — `GET /stats/summary` with totals, by-type, last 24h,
+  top-5 in 7 days. Aggregation runs on the database via a stored
+  `type = payload->>'type'` generated column with a `(type, created_at)`
+  index. Caffeine cache (30s TTL) invalidated on event create/delete.
+- **Authentication** — JWT HS256, `POST /auth/login`, USER and ADMIN roles
+  enforced via `@PreAuthorize`, BCrypt-encoded users seeded from
+  `app.users[*]`. Algorithm pinned to defeat `alg=none`/HS-RS confusion;
+  startup check rejects secrets shorter than 32 bytes.
+- **Concurrent consumer** (Python) — per-partition workers preserve
+  per-key ordering, bounded queue applies backpressure, only the highest
+  contiguous-completed offset per partition is committed, graceful drain
+  on SIGTERM/SIGINT, deterministic Minio object key `{event_id}.xml`
+  makes replay idempotent.
+
+### Run
+
+```bash
+cd dev && docker compose up -d
+cd ../services/event-api && ./mvnw spring-boot:run
+# in another terminal:
+cd services/event-processor-python
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt && python main.py
+```
+
+Smoke:
+
+```bash
+TOKEN=$(curl -s -X POST http://localhost:8080/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"user","password":"user"}' | jq -r .token)
+curl -X POST http://localhost:8080/events -H 'Content-Type: application/json' \
+  -d '{"type":"click"}'
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/events | jq
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/stats/summary | jq
+```
+
+Default seeded users: `user/user` (USER) and `admin/admin` (USER + ADMIN).
+For non-local environments, override `USER_PASSWORD` / `ADMIN_PASSWORD`
+(or pre-hashed `*_PASSWORD_HASH`) via env.
+
+### Tests
+
+- Java: `cd services/event-api && mvn test` — 32 tests via Testcontainers
+  (Postgres) + EmbeddedKafka. Docker daemon required.
+- Python: `cd services/event-processor-python && pip install -r requirements-dev.txt && pytest`
+  — 10 tests (offset tracker, processor, worker — backpressure, ordering,
+  poison-message handling).
+
+### Postman
+
+`postman/EventApi.postman_collection.json` — 32 requests across Auth /
+Events / Stats / Delete / CORS, with `pm.test` assertions on every
+request and auto-saved JWT after `Login as user`/`admin`.
+
+### Changes to the supplied code
+
+- **`db/init.sql`**: `payload TEXT` → `JSONB`; added a stored generated
+  column `type = payload->>'type'` with a `(type, created_at)` index;
+  `created_at` is `TIMESTAMPTZ`. Read API can return real JSON objects
+  and stats can group by type without parsing JSON in the JVM.
+- **`event-api`** reorganised by feature package (`event` / `auth` /
+  `stats` / `security` / `error` / `config`).
+- **`POST /events` returns 202 Accepted** (was 200) — the work is async.
+- **Kafka producer**: `enable.idempotence=true`, `acks=all`.
+- **`event-processor-python`** split into a small package
+  (`event_processor/{config,processor,worker,consumer,offset_tracker}.py`)
+  and the random `uuid4().xml` upload key replaced with a deterministic
+  `{event_id}.xml`. Same-id replay overwrites the same object — no
+  duplicates.
+

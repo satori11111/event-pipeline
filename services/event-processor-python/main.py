@@ -1,68 +1,58 @@
-"""
-event-processor (Python)
+"""event-processor entrypoint. See `event_processor/consumer.py` for the concurrency model."""
+from __future__ import annotations
 
-Consumes events from a Kafka topic, transforms each JSON payload into XML,
-and stores the result in a Minio bucket.
-"""
-
-import json
+import logging
+import signal
 import sys
-import uuid
-from io import BytesIO
 
-import xmltodict
-from confluent_kafka import Consumer
 from minio import Minio
 
-KAFKA_BOOTSTRAP = "localhost:9092"
-MINIO_ENDPOINT = "localhost:9000"
-MINIO_ACCESS_KEY = "minioadmin"
-MINIO_SECRET_KEY = "minioadmin"
-
-TOPIC = "events"
-BUCKET = "events"
-GROUP_ID = "event-processor-group"
+from event_processor.config import Config
+from event_processor.consumer import ConsumerService
+from event_processor.processor import XmlMinioProcessor
 
 
-def ensure_bucket(client):
-    if not client.bucket_exists(BUCKET):
-        client.make_bucket(BUCKET)
-        print(f'Created bucket "{BUCKET}"', flush=True)
+log = logging.getLogger("event-processor")
 
 
-def main():
-    minio_client = Minio(
-        MINIO_ENDPOINT,
-        access_key=MINIO_ACCESS_KEY,
-        secret_key=MINIO_SECRET_KEY,
-        secure=False,
+def _setup_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-5s %(threadName)s %(name)s - %(message)s",
+        stream=sys.stdout,
     )
-    ensure_bucket(minio_client)
 
-    consumer = Consumer({
-        "bootstrap.servers": KAFKA_BOOTSTRAP,
-        "group.id": GROUP_ID,
-        "auto.offset.reset": "earliest",
-    })
-    consumer.subscribe([TOPIC])
 
-    while True:
-        msg = consumer.poll(timeout=1.0)
-        if msg is None:
-            continue
-        if msg.error():
-            print(f"Consumer error: {msg.error()}", file=sys.stderr, flush=True)
-            continue
+def _ensure_bucket(client: Minio, bucket: str) -> None:
+    if not client.bucket_exists(bucket):
+        client.make_bucket(bucket)
+        log.info("Created bucket %r", bucket)
 
-        data = json.loads(msg.value().decode("utf-8"))
-        xml = xmltodict.unparse({"event": data}, pretty=True)
 
-        filename = f"{uuid.uuid4()}.xml"
-        body = xml.encode("utf-8")
-        minio_client.put_object(BUCKET, filename, BytesIO(body), length=len(body))
+def main() -> int:
+    _setup_logging()
+    config = Config.from_env()
 
-        print(f"Saved {filename}", flush=True)
+    minio_client = Minio(
+        config.minio_endpoint,
+        access_key=config.minio_access_key,
+        secret_key=config.minio_secret_key,
+        secure=config.minio_secure,
+    )
+    _ensure_bucket(minio_client, config.minio_bucket)
+
+    processor = XmlMinioProcessor(minio_client, config.minio_bucket)
+    service = ConsumerService(config, processor)
+
+    def _on_signal(signum, _frame):
+        log.info("Received signal %s — initiating graceful shutdown", signum)
+        service.request_stop()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    return service.run()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
